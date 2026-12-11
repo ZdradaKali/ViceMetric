@@ -18,7 +18,7 @@ namespace vh { Api api; }
 
 namespace {
 
-constexpr const char* kVersion = "0.2.0";
+constexpr const char* kVersion = "0.3.0";
 
 // Supported build: Xbox Series 1.0.2.1 (getGameVersion()).
 constexpr uint32_t kGameBuild = 1794606036u;
@@ -46,6 +46,13 @@ constexpr size_t kOffIndex  = 0x198;  // int32*
 constexpr size_t kOffDirty  = 0x1A0;  // uint8: 1 = the array is sent during this call
 
 constexpr int kMaxExcluded = 64;
+constexpr int kMaxCaps = 64;
+
+// Display cap for one model: the needle stops at the end of the dial instead of wrapping around.
+struct Cap {
+    uint64_t model;
+    float max;  // in the displayed unit (km/h after conversion)
+};
 
 struct Settings {
     bool enabled = true;
@@ -56,6 +63,8 @@ struct Settings {
     int probeIntervalMs = 250;
     uint64_t excluded[kMaxExcluded] = {};
     int excludedCount = 0;
+    Cap caps[kMaxCaps] = {};
+    int capCount = 0;
 };
 
 HMODULE g_module = nullptr;
@@ -74,6 +83,7 @@ volatile LONG g_active = 0;              // 1 = conversion active
 volatile float g_nativeSpeedMs = -1.0f;  // vehicle GET_ENTITY_SPEED (m/s), -1 on foot
 volatile uint64_t g_vehicleModel = 0;    // player vehicle model, 0 on foot
 volatile LONG g_vehicleExcluded = 0;     // 1 = model listed in ExcludeModels
+volatile float g_vehicleCap = 0.0f;      // MaxSpeed cap of the current vehicle, 0 = none
 volatile LONG g_converted = 0;           // converted sends (for the log)
 bool g_started = false;
 
@@ -134,6 +144,39 @@ void parseExcluded(const char* text) {
     }
 }
 
+// MaxSpeed=0xMODEL:180, 0xMODEL2:200
+void parseCaps(const char* text) {
+    const char* p = text;
+    while (*p && g_settings.capCount < kMaxCaps) {
+        while (*p == ' ' || *p == ',' || *p == ';' || *p == '\t') ++p;
+        if (!*p) break;
+        const char* item = p;
+        char* end = nullptr;
+        unsigned long long model = std::strtoull(p, &end, 0);
+        bool ok = end != p && model != 0;
+        double max = 0.0;
+        if (ok) {
+            p = end;
+            while (*p == ' ') ++p;
+            ok = *p == ':' || *p == '=';
+            if (ok) {
+                ++p;
+                max = std::strtod(p, &end);
+                ok = end != p && max > 0.0 && max < 10000.0;
+                if (ok) p = end;
+            }
+        }
+        if (ok) {
+            g_settings.caps[g_settings.capCount].model = model;
+            g_settings.caps[g_settings.capCount].max = (float)max;
+            ++g_settings.capCount;
+        } else {
+            while (*p && *p != ',' && *p != ';') ++p;  // unreadable entry: skip it
+            logf("MaxSpeed: ignoring unreadable entry \"%.*s\", expected 0xMODEL:180", (int)(p - item), item);
+        }
+    }
+}
+
 void loadSettings() {
     char path[MAX_PATH];
     std::snprintf(path, sizeof(path), "%sViceMetric.ini", g_dir);
@@ -160,12 +203,21 @@ void loadSettings() {
 
     GetPrivateProfileStringA("ViceMetric", "ExcludeModels", "", buf, sizeof(buf), path);
     parseExcluded(buf);
+
+    GetPrivateProfileStringA("ViceMetric", "MaxSpeed", "", buf, sizeof(buf), path);
+    parseCaps(buf);
 }
 
 bool isExcluded(uint64_t model) {
     for (int i = 0; i < g_settings.excludedCount; ++i)
         if (g_settings.excluded[i] == model) return true;
     return false;
+}
+
+float capFor(uint64_t model) {
+    for (int i = 0; i < g_settings.capCount; ++i)
+        if (g_settings.caps[i].model == model) return g_settings.caps[i].max;
+    return 0.0f;
 }
 
 // ---------------------------------------------------------------- screens
@@ -210,9 +262,12 @@ Screen* screenFor(void* self, bool* first) {
 
 void logNewScreen(const Screen* s, uint32_t count, const int32_t* index) {
     char buf[1024];
-    int n = std::snprintf(buf, sizeof(buf), "screen #%d seen (object %p, %u values, vehicle 0x%016llX%s), source index =",
+    char cap[32] = "";
+    const float c = g_vehicleCap;
+    if (c > 0.0f && !g_vehicleExcluded) std::snprintf(cap, sizeof(cap), ", capped at %.0f", c);
+    int n = std::snprintf(buf, sizeof(buf), "screen #%d seen (object %p, %u values, vehicle 0x%016llX%s%s), source index =",
                           s->id, s->self, count, (unsigned long long)g_vehicleModel,
-                          g_vehicleExcluded ? ", EXCLUDED" : "");
+                          g_vehicleExcluded ? ", EXCLUDED" : "", cap);
     if (readable(index, count * sizeof(int32_t)))
         for (uint32_t i = 0; i < count && n < (int)sizeof(buf) - 16; ++i)
             n += std::snprintf(buf + n, sizeof(buf) - n, " %d", index[i]);
@@ -250,6 +305,8 @@ void detourInstrumentsUpdate(void* self, void* msg) {
             if (!g_vehicleExcluded) {
                 slot = &values[idx];
                 *slot = (float)(original * g_settings.factor);
+                const float cap = g_vehicleCap;
+                if (cap > 0.0f && *slot > cap) *slot = cap;  // needle pinned at the end of the dial
                 InterlockedIncrement(&g_converted);
             }
             if (g_settings.probe && s) {
@@ -291,6 +348,7 @@ void updateVehicle() {
         if (g_vehicleModel) logf("on foot");
         g_vehicleModel = 0;
         g_vehicleExcluded = 0;
+        g_vehicleCap = 0.0f;
         return;
     }
 
@@ -301,10 +359,16 @@ void updateVehicle() {
     const uint64_t model = r ? r[0] : 0;
     if (model != g_vehicleModel) {
         const bool excl = isExcluded(model);
+        const float cap = capFor(model);
         g_vehicleExcluded = excl ? 1 : 0;
+        g_vehicleCap = cap;
         g_vehicleModel = model;
-        logf("vehicle: model 0x%016llX%s", (unsigned long long)model,
-             excl ? " (in ExcludeModels: not converted)" : "");
+        char extra[96] = "";
+        if (excl)
+            std::snprintf(extra, sizeof(extra), " (in ExcludeModels: not converted)");
+        else if (cap > 0.0f)
+            std::snprintf(extra, sizeof(extra), " (MaxSpeed: display capped at %.0f)", cap);
+        logf("vehicle: model 0x%016llX%s", (unsigned long long)model, extra);
     }
 
     if (g_settings.probe) {
@@ -326,9 +390,10 @@ void start() {
     g_base = vh::api.getGameBase();
     const uint32_t hookVer = vh::api.getHookVersion ? vh::api.getHookVersion() : 0;
     logf("ViceMetric %s, ViceHook %06X, game build %u, image at %p", kVersion, hookVer, build, (void*)g_base);
-    logf("settings: Enabled=%d Factor=%.6f SpeedIndex=%d Label=%s Probe=%d ExcludeModels=%d model(s)",
+    logf("settings: Enabled=%d Factor=%.6f SpeedIndex=%d Label=%s Probe=%d ExcludeModels=%d model(s) "
+         "MaxSpeed=%d model(s)",
          g_settings.enabled, g_settings.factor, g_settings.speedIndex, g_settings.label, g_settings.probe,
-         g_settings.excludedCount);
+         g_settings.excludedCount, g_settings.capCount);
 
     if (!g_settings.enabled) {
         logf("Enabled=0: no hook installed, the game is untouched");

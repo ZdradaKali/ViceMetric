@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ViceMetric VERSION 0.2.0 LANGUAGES CXX)
+project(ViceMetric VERSION 0.3.0 LANGUAGES CXX)
 
 # ViceHook plugin (.asi = x64 DLL). Builds with MSVC (Visual Studio 2019+)
 # or MinGW-w64. No dependencies: ViceHook.dll is resolved at load time.
