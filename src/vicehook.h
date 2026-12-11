@@ -16,6 +16,7 @@ using FnGetGameBase      = uint64_t (*)();
 using FnGetGameVersion   = uint32_t (*)();
 using FnGetHookVersion   = uint32_t (*)();
 using FnLogLine          = void (*)(const char* text);
+using FnShowNotification = void (*)(const char* text);  // on-screen message (queue of 5 at most)
 
 template <class T>
 T proc(HMODULE h, const char* name) {
@@ -33,6 +34,7 @@ struct Api {
     FnGetGameVersion   getGameVersion   = nullptr;
     FnGetHookVersion   getHookVersion   = nullptr;
     FnLogLine          logLine          = nullptr;
+    FnShowNotification showNotification = nullptr;
 
     // Returns false if a required function is missing.
     bool load() {
@@ -48,6 +50,7 @@ struct Api {
         getGameVersion   = proc<FnGetGameVersion>(h, "getGameVersion");
         getHookVersion   = proc<FnGetHookVersion>(h, "getHookVersion");
         logLine          = proc<FnLogLine>(h, "logLine");
+        showNotification = proc<FnShowNotification>(h, "showNotification");
         return scriptRegister && scriptUnregister && scriptWait && nativeInit &&
                nativePush64 && nativeCall && getGameBase && getGameVersion;
     }

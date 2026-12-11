@@ -18,7 +18,7 @@ namespace vh { Api api; }
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.4.0";
 
 // Supported build: Xbox Series 1.0.2.1 (getGameVersion()).
 constexpr uint32_t kGameBuild = 1794606036u;
@@ -51,7 +51,16 @@ constexpr int kMaxCaps = 64;
 // Display cap for one model: the needle stops at the end of the dial instead of wrapping around.
 struct Cap {
     uint64_t model;
-    float max;  // in the displayed unit (km/h after conversion)
+    float max;  // in the displayed unit (km/h after conversion), -1 = never capped
+};
+
+constexpr int kMaxDials = 64;
+
+// Screen type (fingerprint of its source index list) marked as a needle dial.
+// Every vehicle sharing that screen type gets capped at once.
+struct Dial {
+    uint32_t layout;
+    volatile float max;  // 0 = DialMax, >0 = own value, -1 = not capped
 };
 
 struct Settings {
@@ -65,11 +74,17 @@ struct Settings {
     int excludedCount = 0;
     Cap caps[kMaxCaps] = {};
     int capCount = 0;
+    float dialMax = 180.0f;
+    bool dialAll = false;     // DialScreens=* : every screen is a dial
+    int dialKey = VK_END;     // key that marks the current vehicle's screen, 0 = none
+    Dial dials[kMaxDials] = {};
+    volatile LONG dialCount = 0;
 };
 
 HMODULE g_module = nullptr;
 Settings g_settings;
 char g_dir[MAX_PATH] = {};
+char g_iniPath[MAX_PATH] = {};
 uint64_t g_base = 0;
 
 CRITICAL_SECTION g_logLock;
@@ -83,7 +98,9 @@ volatile LONG g_active = 0;              // 1 = conversion active
 volatile float g_nativeSpeedMs = -1.0f;  // vehicle GET_ENTITY_SPEED (m/s), -1 on foot
 volatile uint64_t g_vehicleModel = 0;    // player vehicle model, 0 on foot
 volatile LONG g_vehicleExcluded = 0;     // 1 = model listed in ExcludeModels
-volatile float g_vehicleCap = 0.0f;      // MaxSpeed cap of the current vehicle, 0 = none
+volatile float g_vehicleCap = 0.0f;      // model's MaxSpeed: >0 cap, -1 never, 0 = not listed
+constexpr int kMaxVehicleLayouts = 4;
+volatile LONG g_vehicleLayouts[kMaxVehicleLayouts] = {};  // screen types seen in the current vehicle
 volatile LONG g_converted = 0;           // converted sends (for the log)
 bool g_started = false;
 
@@ -162,13 +179,13 @@ void parseCaps(const char* text) {
             if (ok) {
                 ++p;
                 max = std::strtod(p, &end);
-                ok = end != p && max > 0.0 && max < 10000.0;
+                ok = end != p && max >= 0.0 && max < 10000.0;
                 if (ok) p = end;
             }
         }
         if (ok) {
             g_settings.caps[g_settings.capCount].model = model;
-            g_settings.caps[g_settings.capCount].max = (float)max;
+            g_settings.caps[g_settings.capCount].max = max > 0.0 ? (float)max : -1.0f;
             ++g_settings.capCount;
         } else {
             while (*p && *p != ',' && *p != ';') ++p;  // unreadable entry: skip it
@@ -177,9 +194,72 @@ void parseCaps(const char* text) {
     }
 }
 
+// DialScreens=*, 0x1A2B3C4D, 0x55AA55AA:200, 0x12345678:0
+void parseDials(const char* text) {
+    const char* p = text;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == ';' || *p == '\t') ++p;
+        if (!*p) break;
+        if (*p == '*') {
+            g_settings.dialAll = true;
+            ++p;
+            continue;
+        }
+        const char* item = p;
+        char* end = nullptr;
+        unsigned long long layout = std::strtoull(p, &end, 0);
+        bool ok = end != p && layout != 0 && layout <= 0xFFFFFFFFull;
+        double max = 0.0;
+        if (ok) {
+            p = end;
+            while (*p == ' ') ++p;
+            if (*p == ':' || *p == '=') {
+                ++p;
+                max = std::strtod(p, &end);
+                ok = end != p && max >= 0.0 && max < 10000.0;
+                if (ok) {
+                    p = end;
+                    if (max == 0.0) max = -1.0;  // :0 = never capped
+                }
+            }
+        }
+        if (ok && g_settings.dialCount < kMaxDials) {
+            Dial& d = g_settings.dials[g_settings.dialCount++];
+            d.layout = (uint32_t)layout;
+            d.max = (float)max;
+        } else if (!ok) {
+            while (*p && *p != ',' && *p != ';') ++p;
+            logf("DialScreens: ignoring unreadable entry \"%.*s\", expected 0x1A2B3C4D or 0x1A2B3C4D:200",
+                 (int)(p - item), item);
+        }
+    }
+}
+
+int parseKey(const char* text) {
+    struct Named { const char* name; int vk; };
+    static const Named kNames[] = {
+        {"End", VK_END}, {"Home", VK_HOME}, {"PageUp", VK_PRIOR}, {"PageDown", VK_NEXT},
+        {"Delete", VK_DELETE}, {"Pause", VK_PAUSE}, {"ScrollLock", VK_SCROLL},
+        {"Multiply", VK_MULTIPLY}, {"Divide", VK_DIVIDE}, {"Add", VK_ADD}, {"Subtract", VK_SUBTRACT},
+    };
+    while (*text == ' ') ++text;
+    if (!*text || _stricmp(text, "none") == 0) return 0;
+    for (const Named& n : kNames)
+        if (_stricmp(text, n.name) == 0) return n.vk;
+    if ((text[0] == 'F' || text[0] == 'f') && text[1] >= '1' && text[1] <= '9') {
+        const int f = std::atoi(text + 1);
+        if (f >= 1 && f <= 24) return VK_F1 + f - 1;
+    }
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(text, &end, 0);
+    if (end != text && v > 0 && v < 256) return (int)v;
+    logf("DialKey=%s unknown: using End", text);
+    return VK_END;
+}
+
 void loadSettings() {
-    char path[MAX_PATH];
-    std::snprintf(path, sizeof(path), "%sViceMetric.ini", g_dir);
+    std::snprintf(g_iniPath, sizeof(g_iniPath), "%sViceMetric.ini", g_dir);
+    const char* path = g_iniPath;
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
         logf("ViceMetric.ini not found: using defaults");
 
@@ -206,6 +286,20 @@ void loadSettings() {
 
     GetPrivateProfileStringA("ViceMetric", "MaxSpeed", "", buf, sizeof(buf), path);
     parseCaps(buf);
+
+    GetPrivateProfileStringA("ViceMetric", "DialMax", "180", buf, sizeof(buf), path);
+    double dm = std::strtod(buf, &end);
+    if (end == buf || dm <= 0.0 || dm >= 10000.0) {
+        logf("DialMax=%s is invalid: using 180", buf);
+        dm = 180.0;
+    }
+    g_settings.dialMax = (float)dm;
+
+    GetPrivateProfileStringA("ViceMetric", "DialScreens", "", buf, sizeof(buf), path);
+    parseDials(buf);
+
+    GetPrivateProfileStringA("ViceMetric", "DialKey", "End", buf, sizeof(buf), path);
+    g_settings.dialKey = parseKey(buf);
 }
 
 bool isExcluded(uint64_t model) {
@@ -218,6 +312,27 @@ float capFor(uint64_t model) {
     for (int i = 0; i < g_settings.capCount; ++i)
         if (g_settings.caps[i].model == model) return g_settings.caps[i].max;
     return 0.0f;
+}
+
+// Cap of a screen type: >0 cap, 0 = none.
+float dialCapFor(uint32_t layout) {
+    const LONG n = g_settings.dialCount;
+    for (LONG i = 0; i < n; ++i) {
+        const Dial& d = g_settings.dials[i];
+        if (d.layout != layout) continue;
+        const float m = d.max;
+        if (m < 0.0f) return 0.0f;
+        return m > 0.0f ? m : g_settings.dialMax;
+    }
+    return g_settings.dialAll ? g_settings.dialMax : 0.0f;
+}
+
+// Effective cap of a screen in the current vehicle: the model's MaxSpeed first, then its screen type.
+float effectiveCap(uint32_t layout) {
+    const float c = g_vehicleCap;
+    if (c > 0.0f) return c;
+    if (c < 0.0f) return 0.0f;
+    return dialCapFor(layout);
 }
 
 // ---------------------------------------------------------------- screens
@@ -235,24 +350,42 @@ bool readable(const void* p, size_t n) {
 struct Screen {
     void* self;
     int id;
+    uint32_t layout;  // fingerprint of the source index list (= screen type)
     DWORD lastLog;
 };
-constexpr int kMaxScreens = 64;
+constexpr int kMaxScreens = 64;  // the oldest ones get recycled
 Screen g_screens[kMaxScreens];
-int g_screenCount = 0;
+int g_screenCount = 0;           // screens seen since loading
+
+// FNV-1a fingerprint of the value count and source index list, never 0.
+uint32_t layoutOf(uint32_t count, const int32_t* index) {
+    uint32_t h = 2166136261u;
+    auto mix = [&h](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            h ^= (v >> (8 * i)) & 0xFF;
+            h *= 16777619u;
+        }
+    };
+    mix(count);
+    if (readable(index, count * sizeof(int32_t)))
+        for (uint32_t i = 0; i < count; ++i) mix((uint32_t)index[i]);
+    return h ? h : 1;
+}
 CRITICAL_SECTION g_screenLock;
 
 // Returns the screen (created when first seen) and tells whether it is new.
-Screen* screenFor(void* self, bool* first) {
+Screen* screenFor(void* self, uint32_t count, const int32_t* index, bool* first) {
     *first = false;
     EnterCriticalSection(&g_screenLock);
     Screen* s = nullptr;
-    for (int i = 0; i < g_screenCount; ++i)
+    const int used = g_screenCount < kMaxScreens ? g_screenCount : kMaxScreens;
+    for (int i = 0; i < used; ++i)
         if (g_screens[i].self == self) s = &g_screens[i];
-    if (!s && g_screenCount < kMaxScreens) {
-        s = &g_screens[g_screenCount];
+    if (!s) {
+        s = &g_screens[g_screenCount % kMaxScreens];
         s->self = self;
         s->id = g_screenCount++;
+        s->layout = layoutOf(count, index);
         s->lastLog = 0;
         *first = true;
     }
@@ -263,10 +396,11 @@ Screen* screenFor(void* self, bool* first) {
 void logNewScreen(const Screen* s, uint32_t count, const int32_t* index) {
     char buf[1024];
     char cap[32] = "";
-    const float c = g_vehicleCap;
+    const float c = effectiveCap(s->layout);
     if (c > 0.0f && !g_vehicleExcluded) std::snprintf(cap, sizeof(cap), ", capped at %.0f", c);
-    int n = std::snprintf(buf, sizeof(buf), "screen #%d seen (object %p, %u values, vehicle 0x%016llX%s%s), source index =",
-                          s->id, s->self, count, (unsigned long long)g_vehicleModel,
+    int n = std::snprintf(buf, sizeof(buf),
+                          "screen #%d seen (object %p, type 0x%08X, %u values, vehicle 0x%016llX%s%s), source index =",
+                          s->id, s->self, s->layout, count, (unsigned long long)g_vehicleModel,
                           g_vehicleExcluded ? ", EXCLUDED" : "", cap);
     if (readable(index, count * sizeof(int32_t)))
         for (uint32_t i = 0; i < count && n < (int)sizeof(buf) - 16; ++i)
@@ -287,6 +421,15 @@ void logProbe(const Screen* s, uint32_t count, const float* values, float origin
     logf("%s", buf);
 }
 
+// Remembers the screen types shown while in the current vehicle.
+void noteVehicleLayout(uint32_t layout) {
+    for (int i = 0; i < kMaxVehicleLayouts; ++i) {
+        const LONG v = g_vehicleLayouts[i];
+        if (v == (LONG)layout) return;
+        if (v == 0 && InterlockedCompareExchange(&g_vehicleLayouts[i], (LONG)layout, 0) == 0) return;
+    }
+}
+
 void detourInstrumentsUpdate(void* self, void* msg) {
     uint8_t* obj = (uint8_t*)self;
     float* slot = nullptr;
@@ -298,14 +441,16 @@ void detourInstrumentsUpdate(void* self, void* msg) {
         const int idx = g_settings.speedIndex;
         if (values && count > 0 && count <= 128 && idx >= 0 && (uint32_t)idx < count) {
             bool first = false;
-            Screen* s = screenFor(self, &first);
-            if (s && first) logNewScreen(s, count, *(int32_t* const*)(obj + kOffIndex));
+            const int32_t* index = *(int32_t* const*)(obj + kOffIndex);
+            Screen* s = screenFor(self, count, index, &first);
+            if (s && first) logNewScreen(s, count, index);
+            if (s && g_vehicleModel) noteVehicleLayout(s->layout);
 
             original = values[idx];
             if (!g_vehicleExcluded) {
                 slot = &values[idx];
                 *slot = (float)(original * g_settings.factor);
-                const float cap = g_vehicleCap;
+                const float cap = s ? effectiveCap(s->layout) : 0.0f;
                 if (cap > 0.0f && *slot > cap) *slot = cap;  // needle pinned at the end of the dial
                 InterlockedIncrement(&g_converted);
             }
@@ -349,6 +494,7 @@ void updateVehicle() {
         g_vehicleModel = 0;
         g_vehicleExcluded = 0;
         g_vehicleCap = 0.0f;
+        for (int i = 0; i < kMaxVehicleLayouts; ++i) g_vehicleLayouts[i] = 0;
         return;
     }
 
@@ -363,11 +509,14 @@ void updateVehicle() {
         g_vehicleExcluded = excl ? 1 : 0;
         g_vehicleCap = cap;
         g_vehicleModel = model;
+        for (int i = 0; i < kMaxVehicleLayouts; ++i) g_vehicleLayouts[i] = 0;
         char extra[96] = "";
         if (excl)
             std::snprintf(extra, sizeof(extra), " (in ExcludeModels: not converted)");
         else if (cap > 0.0f)
             std::snprintf(extra, sizeof(extra), " (MaxSpeed: display capped at %.0f)", cap);
+        else if (cap < 0.0f)
+            std::snprintf(extra, sizeof(extra), " (MaxSpeed: never capped)");
         logf("vehicle: model 0x%016llX%s", (unsigned long long)model, extra);
     }
 
@@ -382,6 +531,102 @@ void updateVehicle() {
     }
 }
 
+// ---------------------------------------------------------------- dial key
+
+void notify(const char* text) {
+    if (vh::api.showNotification) vh::api.showNotification(text);
+}
+
+// Rising edge of DialKey, only while the game window is in the foreground.
+bool dialKeyPressed() {
+    static bool wasDown = false;
+    if (!g_settings.dialKey) return false;
+    const bool down = (GetAsyncKeyState(g_settings.dialKey) & 0x8000) != 0;
+    const bool pressed = down && !wasDown;
+    wasDown = down;
+    if (!pressed) return false;
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void setDial(uint32_t layout, bool on) {
+    for (LONG i = 0; i < g_settings.dialCount; ++i) {
+        Dial& d = g_settings.dials[i];
+        if (d.layout != layout) continue;
+        if (!on) d.max = -1.0f;
+        else if (d.max < 0.0f) d.max = 0.0f;
+        return;
+    }
+    const LONG n = g_settings.dialCount;
+    if (n >= kMaxDials) {
+        logf("DialScreens is full (%d screen types)", kMaxDials);
+        return;
+    }
+    g_settings.dials[n].layout = layout;
+    g_settings.dials[n].max = on ? 0.0f : -1.0f;
+    InterlockedExchange(&g_settings.dialCount, n + 1);
+}
+
+void saveDials() {
+    char buf[1024];
+    int n = 0;
+    buf[0] = '\0';
+    if (g_settings.dialAll) n += std::snprintf(buf, sizeof(buf), "*");
+    for (LONG i = 0; i < g_settings.dialCount && n < (int)sizeof(buf) - 32; ++i) {
+        const Dial& d = g_settings.dials[i];
+        const float m = d.max;
+        if (m < 0.0f && !g_settings.dialAll) continue;  // removed: no need to write it
+        n += std::snprintf(buf + n, sizeof(buf) - n, "%s0x%08X", n ? ", " : "", d.layout);
+        if (m < 0.0f) n += std::snprintf(buf + n, sizeof(buf) - n, ":0");
+        else if (m > 0.0f) n += std::snprintf(buf + n, sizeof(buf) - n, ":%g", (double)m);
+    }
+    if (!WritePrivateProfileStringA("ViceMetric", "DialScreens", buf, g_iniPath))
+        logf("could not write DialScreens to ViceMetric.ini (error %lu)", GetLastError());
+    logf("DialScreens=%s", buf);
+}
+
+// Marks (or unmarks) the current vehicle's screens as needle dials.
+void toggleDial() {
+    if (!g_vehicleModel) {
+        notify("ViceMetric: get in a vehicle first");
+        return;
+    }
+    if (g_vehicleCap != 0.0f) {
+        notify("ViceMetric: this model has its own MaxSpeed value (ViceMetric.ini)");
+        return;
+    }
+    uint32_t layouts[kMaxVehicleLayouts];
+    int n = 0;
+    for (int i = 0; i < kMaxVehicleLayouts; ++i)
+        if (g_vehicleLayouts[i]) layouts[n++] = (uint32_t)g_vehicleLayouts[i];
+    if (!n) {
+        notify("ViceMetric: no dashboard seen in this vehicle yet");
+        return;
+    }
+    bool capped = false;
+    for (int i = 0; i < n; ++i)
+        if (dialCapFor(layouts[i]) > 0.0f) capped = true;
+    for (int i = 0; i < n; ++i) setDial(layouts[i], !capped);
+    saveDials();
+
+    char list[64] = "";
+    int m = 0;
+    for (int i = 0; i < n && m < (int)sizeof(list) - 12; ++i)
+        m += std::snprintf(list + m, sizeof(list) - m, " 0x%08X", layouts[i]);
+    char msg[160];
+    if (!capped) {
+        std::snprintf(msg, sizeof(msg), "ViceMetric: needle capped at %.0f on this screen type", dialCapFor(layouts[0]));
+        logf("dial key: screen type(s)%s capped (vehicle 0x%016llX)", list, (unsigned long long)g_vehicleModel);
+    } else {
+        std::snprintf(msg, sizeof(msg), "ViceMetric: cap removed on this screen type");
+        logf("dial key: cap removed for screen type(s)%s (vehicle 0x%016llX)", list,
+             (unsigned long long)g_vehicleModel);
+    }
+    notify(msg);
+}
+
 // ---------------------------------------------------------------- startup
 
 void start() {
@@ -391,9 +636,10 @@ void start() {
     const uint32_t hookVer = vh::api.getHookVersion ? vh::api.getHookVersion() : 0;
     logf("ViceMetric %s, ViceHook %06X, game build %u, image at %p", kVersion, hookVer, build, (void*)g_base);
     logf("settings: Enabled=%d Factor=%.6f SpeedIndex=%d Label=%s Probe=%d ExcludeModels=%d model(s) "
-         "MaxSpeed=%d model(s)",
+         "MaxSpeed=%d model(s) DialMax=%.0f DialScreens=%s%ld type(s) DialKey=0x%02X",
          g_settings.enabled, g_settings.factor, g_settings.speedIndex, g_settings.label, g_settings.probe,
-         g_settings.excludedCount, g_settings.capCount);
+         g_settings.excludedCount, g_settings.capCount, g_settings.dialMax, g_settings.dialAll ? "* + " : "",
+         (long)g_settings.dialCount, g_settings.dialKey);
 
     if (!g_settings.enabled) {
         logf("Enabled=0: no hook installed, the game is untouched");
@@ -431,6 +677,7 @@ void scriptMain() {
     for (;;) {
         if (g_active) {
             updateVehicle();
+            if (dialKeyPressed()) toggleDial();
             const DWORD now = GetTickCount();
             if (now - lastStat >= 60000) {  // one summary per minute
                 lastStat = now;

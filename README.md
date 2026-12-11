@@ -5,7 +5,7 @@ A [ViceHook](https://github.com/0x000NULL/vicehook) plugin for GTA VI that makes
 It works on every vehicle that uses the game's digital dashboard system (bikes and cars). Only the displayed number changes: physics, the HUD, the GPS and the minimap are left alone. Dials driven by the same system (for example a speed arc next to the digital readout) follow the converted value.
 
 > **Known limitations:** the number switches to km/h, but the small **"MPH" label** above it stays. It is drawn inside the dashboard's own UI file, packed in the game's archives, which can't be modded yet.
-> Same for the graduations of analog-style speed dials: the needle now follows km/h, but on a dial graduated up to ~180 it goes past the end (and wraps around) above 180 km/h. Use `MaxSpeed` (see Settings) to pin the needle at the end of the dial instead.
+> Same for the graduations of analog-style speed dials: the needle now follows km/h, but on a dial graduated up to ~180 it goes past the end (and wraps around) above 180 km/h. See [Needle dials](#needle-dials) to pin the needle at the end of the dial instead.
 
 ## Requirements
 
@@ -40,9 +40,21 @@ Delete `ViceMetric.asi`, `ViceMetric.ini` and `ViceMetric.log` from the `mods` f
 | `Label` | `KM/H` | wanted label, **not applied yet** (see the limitation above) |
 | `SpeedIndex` | `0` | position of the speed in the values sent to the screen (leave it) |
 | `ExcludeModels` | empty | vehicle models to leave in mph: comma-separated `0x...` keys, copied from the log's `vehicle: model 0x...` lines |
-| `MaxSpeed` | empty | per-model display cap for needle dials that end too early: `0xMODEL:180`, comma-separated. Above it, the needle (and this screen's number) stays at that value |
+| `DialMax` | `180` | cap applied to screens marked as needle dials |
+| `DialKey` | `End` | key that marks (or unmarks) the current vehicle's screen as a needle dial. Empty = no key |
+| `DialScreens` | empty | capped screen types, filled by the key. `*` = every screen, `0x1A2B3C4D:200` = own cap, `:0` = never capped |
+| `MaxSpeed` | empty | per-model exceptions, take priority: `0xMODEL:200`, `:0` = never capped |
 | `Probe` | `0` | `1` = also log every value sent to the screens (diagnostics) |
 | `ProbeIntervalMs` | `250` | at most one probe line per screen every N ms |
+
+## Needle dials
+
+The scale of analog-style dials (often 0 to 180) is drawn in the screen's own file, so it can't be changed. On those dials the needle goes past the end above 180 km/h. To pin it there:
+
+1. Get in a vehicle whose needle goes too far.
+2. Press **End** (`DialKey`). A notification confirms: "needle capped at 180 on this screen type".
+
+The cap applies to **every vehicle that uses the same screen**, and it is saved automatically in `ViceMetric.ini` (`DialScreens`). Press End again in the same vehicle to remove it. The screen's number, if it has one, also stops at the cap.
 
 ## Log
 
