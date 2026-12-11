@@ -1,0 +1,8 @@
+build/
+out/
+*.log
+*.asi
+*.dll
+*.dll.a
+.vs/
+CMakeSettings.json
